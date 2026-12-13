@@ -1,0 +1,129 @@
+name: Build MazeMind Android
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'mazemind-build.zip'
+      - '.github/workflows/build-android.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      HAS_SIGNING: ${{ secrets.KEYSTORE_BASE64 != '' }}
+    steps:
+      - name: Get source
+        uses: actions/checkout@v4
+
+      - name: Extract uploaded project ZIP
+        run: |
+          test -f mazemind-build.zip || { echo 'Upload mazemind-build.zip to the repository root first.'; exit 1; }
+          mkdir -p source
+          unzip -q mazemind-build.zip -d source
+          test -f source/mazemind-build/www/index.html
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Android SDK 36
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' 'build-tools;36.0.0' 'platform-tools'
+
+      - name: Install dependencies and create Android project
+        working-directory: source/mazemind-build
+        run: |
+          npm install
+          npx cap add android
+          # Use Google's sample AdMob app ID for the installable test APK.
+          sed -i 's#</application>#<meta-data android:name="com.google.android.gms.ads.APPLICATION_ID" android:value="ca-app-pub-3940256099942544~3347511713"/></application>#' android/app/src/main/AndroidManifest.xml
+          npx cap sync android
+          if [ -f android/variables.gradle ]; then
+            sed -i 's/compileSdkVersion = 34/compileSdkVersion = 36/' android/variables.gradle
+            sed -i 's/targetSdkVersion = 34/targetSdkVersion = 36/' android/variables.gradle
+          fi
+          npx cap sync android
+
+      - name: Build test APK
+        working-directory: source/mazemind-build/android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Upload test APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: MazeMind-debug-APK
+          path: source/mazemind-build/android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+      - name: Prepare signing key
+        if: env.HAS_SIGNING == 'true'
+        working-directory: source/mazemind-build
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          echo "$KEYSTORE_BASE64" | base64 --decode > release.jks
+
+      - name: Configure release signing
+        if: env.HAS_SIGNING == 'true'
+        working-directory: source/mazemind-build/android/app
+        env:
+          STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('build.gradle')
+          s = p.read_text()
+          if 'signingConfigs {' not in s:
+              marker = '    buildTypes {'
+              block = '''    signingConfigs {\n        release {\n            storeFile file(System.getenv("KEYSTORE_FILE"))\n            storePassword System.getenv("STORE_PASSWORD")\n            keyAlias System.getenv("KEY_ALIAS")\n            keyPassword System.getenv("STORE_PASSWORD")\n        }\n    }\n\n'''
+              if marker not in s:
+                  raise SystemExit('Could not find buildTypes block in app/build.gradle')
+              s = s.replace(marker, block + marker, 1)
+          # Apply release signing only to the release build type.
+          if 'signingConfig signingConfigs.release' not in s:
+              import re
+              s, n = re.subn(r'(buildTypes\s*\{\s*release\s*\{)', r'\1\n            signingConfig signingConfigs.release', s, count=1)
+              if n != 1:
+                  raise SystemExit('Could not find release build type in app/build.gradle')
+          p.write_text(s)
+          PY
+
+      - name: Switch to production AdMob IDs
+        if: env.HAS_SIGNING == 'true'
+        working-directory: source/mazemind-build
+        run: |
+          sed -i 's/const PROD=false/const PROD=true/' www/index.html
+          sed -i 's#ca-app-pub-3940256099942544~3347511713#ca-app-pub-1053337219858623~5137405786#' android/app/src/main/AndroidManifest.xml
+          npx cap sync android
+
+      - name: Build signed Play Store AAB
+        if: env.HAS_SIGNING == 'true'
+        working-directory: source/mazemind-build/android
+        env:
+          KEYSTORE_FILE: ${{ github.workspace }}/source/mazemind-build/release.jks
+          STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: ./gradlew bundleRelease
+
+      - name: Upload Play Store AAB
+        if: env.HAS_SIGNING == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: MazeMind-Play-Store-AAB
+          path: source/mazemind-build/android/app/build/outputs/bundle/release/app-release.aab
+          if-no-files-found: error
